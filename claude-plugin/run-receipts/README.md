@@ -140,3 +140,11 @@ Run `claude plugin uninstall axiom-run-receipts` and, if you added the marketpla
 I designed it, set the rules for what it may record, and tested it on my own system. AI agents wrote the code under my spec and review. I read Python; I don't claim to write it by hand.
 
 Percy Keith, Deploy Axiom. MIT license.
+
+## Grok Build (Terminal UI)
+
+**On Grok:** Requires Python 3. Use the `receipts` skill; default storage is `$GROK_PLUGIN_DATA/run-receipts` or `RUN_RECEIPTS_DIR`. An absent/non-final Stop message does not assert completion. Counts depend on Grok events delivered and exposed subagent markers; no tool arguments, results or user/model text are stored.
+
+`SessionStart`, `SessionEnd`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure` → same-name Grok events.
+
+Use `grok inspect --json` with the plugin root to verify discovery and trust before relying on this port.

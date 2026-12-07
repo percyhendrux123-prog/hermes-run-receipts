@@ -1,0 +1,13 @@
+{
+  "name": "axiom-run-receipts",
+  "description": "Private lifecycle receipts from Grok hook metadata; never stores arguments, results or text.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Deploy Axiom"
+  },
+  "homepage": "https://github.com/percyhendrux123-prog/hermes-run-receipts",
+  "repository": "https://github.com/percyhendrux123-prog/hermes-run-receipts",
+  "license": "MIT",
+  "hooks": "./hooks/grok.json",
+  "skills": "./grok-skills"
+}
