@@ -35,7 +35,8 @@ def main():
         if not event.get('agentType'):
             core.record_start(base, sid, event.get('source'))
     elif kind == 'SessionEnd':
-        core.finalize(base, sid, core.time.time(), ended=True, end_reason=event.get('reason'))
+        # SessionEnd closes the log; it does not attest successful final output.
+        core.finalize(base, sid, core.time.time(), end_reason=event.get('reason'), stop_is_observation=True)
     elif kind in {'PostToolUse', 'PostToolUseFailure'}:
         core.record_tool(base, sid, event.get('toolName'), failed=kind == 'PostToolUseFailure')
     elif kind == 'StopFailure':

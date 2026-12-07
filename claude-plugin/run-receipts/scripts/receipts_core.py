@@ -30,7 +30,7 @@ FAIL_CAUSES = ("rate_limit", "authentication_failed", "oauth_org_not_allowed",
                "account_on_hold", "billing_error", "invalid_request", "model_not_found",
                "server_error", "max_output_tokens", "cloud_credential_error", "unknown")
 OUTCOMES = ("completed", "completed_no_tools", "completed_with_errors", "failed",
-            "no_turn", "incomplete")
+            "no_turn", "incomplete", "observed_stop")
 SUSPICIOUS = ("completed_with_errors", "failed", "no_turn", "incomplete")
 # The only keys a query will ever return, whatever is on disk.
 RECEIPT_KEYS = ("v", "session_id", "source", "started_at", "ended_at", "duration_s",
@@ -248,7 +248,7 @@ def record_stop_failure(base, session_id, error, now=None):
 
 # ---------------------------------------------------------------- classification
 
-def summarize(events, ended_at, end_reason):
+def summarize(events, ended_at, end_reason, *, stop_is_observation=False):
     """Turn a session's event log into a receipt dict (no ended_at when ended_at is None)."""
     started = None
     source = "unknown"
@@ -289,6 +289,8 @@ def summarize(events, ended_at, end_reason):
             outcome, cause = "no_turn", "no_turn_completed"
         elif last_turn[0] == "fail":
             outcome, cause = "failed", last_turn[1]
+        elif stop_is_observation:
+            outcome = "observed_stop"
         elif last_turn[0] == "empty":
             outcome, cause = "failed", "empty_response"
         elif errors:
@@ -305,7 +307,7 @@ def summarize(events, ended_at, end_reason):
     return receipt
 
 
-def finalize(base, session_id, now, ended=True, end_reason=None):
+def finalize(base, session_id, now, ended=True, end_reason=None, *, stop_is_observation=False):
     """Write the receipt for an open session and remove its event log. Idempotent."""
     path = _open_path(base, session_id)
     ensure_state(base)
@@ -314,7 +316,7 @@ def finalize(base, session_id, now, ended=True, end_reason=None):
         if not text and not os.path.lexists(path):
             return None
         events = _json_lines(text)
-        receipt = summarize(events, now if ended else None, end_reason)
+        receipt = summarize(events, now if ended else None, end_reason, stop_is_observation=stop_is_observation)
         if receipt["session_id"] is None:
             receipt["session_id"] = safe_session_id(session_id)
         append_line(os.path.join(base, "receipts.jsonl"), json.dumps(receipt, separators=(",", ":")))

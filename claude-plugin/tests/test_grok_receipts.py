@@ -40,7 +40,7 @@ class TestGrokReceipts(unittest.TestCase):
         self.assertNotIn('SYNTHETIC_PRIVATE', raw)
         return json.loads(raw)
 
-    def test_metadata_only_completion_and_subagent_filter(self):
+    def test_metadata_only_stop_observation_and_subagent_filter(self):
         self.event('SessionStart', source='startup')
         self.event('PostToolUse', toolName='read_file', toolInput={'x': 'SYNTHETIC_PRIVATE'})
         self.event('PostToolUseFailure', toolName='bash', error='SYNTHETIC_PRIVATE')
@@ -48,7 +48,13 @@ class TestGrokReceipts(unittest.TestCase):
         self.event('Stop', reason='end_turn', lastAssistantMessage='SYNTHETIC_PRIVATE')
         self.event('SessionEnd', reason='other')
         row = self.receipt()
-        self.assertEqual((row['tool_calls'], row['tool_errors'], row['outcome']), (2, 1, 'completed_with_errors'))
+        self.assertEqual((row['tool_calls'], row['tool_errors'], row['outcome']), (2, 1, 'observed_stop'))
+
+    def test_observed_stop_without_tools_is_not_completion(self):
+        self.event('SessionStart')
+        self.event('Stop', reason='end_turn', lastAssistantMessage='SYNTHETIC_PRIVATE')
+        self.event('SessionEnd', reason='prompt_input_exit')
+        self.assertEqual(self.receipt()['outcome'], 'observed_stop')
 
     def test_api_failure_overrides_prior_stop(self):
         self.event('SessionStart')

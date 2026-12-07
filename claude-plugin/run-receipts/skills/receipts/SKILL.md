@@ -14,7 +14,7 @@ Actions:
 - `last [n]`: the most recent receipts (default 10).
 - `suspicious [n]`: receipts from the last 7 days with outcome `completed_with_errors`, `failed`, `no_turn` or `incomplete` (default 10).
 - `session <session-id> [n]`: receipts for one session id (default 50).
-- `outcome <outcome> [n]`: receipts with one outcome (default 10). Outcomes: `completed`, `completed_no_tools`, `completed_with_errors`, `failed`, `no_turn`, `incomplete`.
+- `outcome <outcome> [n]`: receipts with one outcome (default 10). Outcomes: `completed`, `completed_no_tools`, `completed_with_errors`, `failed`, `no_turn`, `incomplete`, and `observed_stop` (Grok Stop observed, completion not established).
 
 `n` is clamped to 1 to 200. Output is JSON, newest first. Map the user's request to one action; with no argument, use `last`. The request was: $ARGUMENTS
 
