@@ -289,10 +289,10 @@ def summarize(events, ended_at, end_reason, *, stop_is_observation=False):
             outcome, cause = "no_turn", "no_turn_completed"
         elif last_turn[0] == "fail":
             outcome, cause = "failed", last_turn[1]
-        elif stop_is_observation:
-            outcome = "observed_stop"
         elif last_turn[0] == "empty":
             outcome, cause = "failed", "empty_response"
+        elif stop_is_observation:
+            outcome = "observed_stop"
         elif errors:
             outcome = "completed_with_errors"
         elif calls:

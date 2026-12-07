@@ -143,7 +143,7 @@ Percy Keith, Deploy Axiom. MIT license.
 
 ## Grok Build (Terminal UI)
 
-**On Grok:** Requires Python 3. Use the `receipts` skill; default storage is `$GROK_PLUGIN_DATA/run-receipts` or `RUN_RECEIPTS_DIR`. A Stop with text is recorded as `observed_stop` on session end, not as a successful turn or proof of delivery. A reported `StopFailure` still records an observed failure. Counts depend on Grok events delivered and exposed subagent markers; no tool arguments, results or user/model text are stored.
+**On Grok:** Requires Python 3. Use the `receipts` skill; default storage is `$GROK_PLUGIN_DATA/run-receipts` or `RUN_RECEIPTS_DIR`. A Stop with nonempty text is recorded as `observed_stop` on session end, not as a successful turn or proof of delivery. An explicitly empty Stop records `failed` / `empty_response`; a reported `StopFailure` also records an observed failure. Counts depend on Grok events delivered and exposed subagent markers; no tool arguments, results or user/model text are stored.
 
 `SessionStart`, `SessionEnd`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure` → same-name Grok events.
 

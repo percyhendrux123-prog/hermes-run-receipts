@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -55,6 +56,21 @@ class TestGrokReceipts(unittest.TestCase):
         self.event('Stop', reason='end_turn', lastAssistantMessage='SYNTHETIC_PRIVATE')
         self.event('SessionEnd', reason='prompt_input_exit')
         self.assertEqual(self.receipt()['outcome'], 'observed_stop')
+
+    def test_empty_stop_is_a_suspicious_failure(self):
+        self.event('SessionStart')
+        self.event('Stop', reason='end_turn', lastAssistantMessage='')
+        self.event('SessionEnd', reason='other')
+        row = self.receipt()
+        self.assertEqual((row['outcome'], row.get('cause')), ('failed', 'empty_response'))
+        query = subprocess.run(
+            [sys.executable, self.root / 'scripts/receipts_query.py', 'suspicious'], cwd=self.home,
+            env=dict(PATH=os.defpath, HOME=str(self.home),
+                     RUN_RECEIPTS_DIR=str(self.data / 'run-receipts')),
+            capture_output=True, text=True, timeout=3,
+        )
+        self.assertEqual((query.returncode, query.stderr), (0, ''))
+        self.assertEqual(json.loads(query.stdout), {'action': 'suspicious', 'count': 1, 'receipts': [row]})
 
     def test_api_failure_overrides_prior_stop(self):
         self.event('SessionStart')
