@@ -33,6 +33,10 @@ SUSPICIOUS_DAYS = 7
 REASON_MAX = 200
 MAX_TOOLS = 200
 DEFAULT_KEEP_DAYS = 30
+LOCK_TIMEOUT_S = 10  # under Hermes's 30 s hook limit: give up rather than hold the job
+
+CAUSES = ("agent_failed", "interrupted", "not_completed", "failure_marker", "empty_response", "no_end_seen")
+_SESSION_ID = re.compile(r"[A-Za-z0-9_.:@+/-]{1,200}")
 
 _IDENT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,79}$")
 # Fallback session-id convention from cron/scheduler.py: f"cron_{job_id}_{YYYYmmdd_HHMMSS}".
@@ -138,7 +142,7 @@ def failure_marker(response):
 def ident(value, default: "str | None" = "unknown"):
     """Identifier-shaped strings only; anything else is not stored."""
     value = value if isinstance(value, str) else ""
-    return value if _IDENT.match(value) else default
+    return value if _IDENT.fullmatch(value) else default
 
 
 def iso(ts):
@@ -290,13 +294,25 @@ class Store:
     def _lock(self):
         class _L:
             def __enter__(s):
-                Store._tlock.acquire()
+                deadline = time.monotonic() + LOCK_TIMEOUT_S
+                if not Store._tlock.acquire(timeout=LOCK_TIMEOUT_S):
+                    raise TimeoutError("receipt lock is busy")
+                s.fd = None
                 try:
                     self._ensure()
                     s.fd = os.open(self.dir / LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
                     os.fchmod(s.fd, 0o600)
-                    fcntl.flock(s.fd, fcntl.LOCK_EX)
+                    while True:
+                        try:
+                            fcntl.flock(s.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("receipt lock is busy") from None
+                            time.sleep(0.02)
                 except BaseException:
+                    if s.fd is not None:
+                        os.close(s.fd)
                     Store._tlock.release()
                     raise
                 return s
@@ -450,6 +466,13 @@ class Store:
                     p.unlink()
         except OSError:
             pass
+        # Every temp file is written under this lock, so any still here was left by a killed writer.
+        for folder in (self.dir, self.open_dir):
+            try:
+                for p in folder.glob(".tmp-*"):
+                    p.unlink()
+            except OSError:
+                pass
 
     def finalize(self, rec):
         with self._lock():
@@ -607,6 +630,41 @@ def format_row(rec):
     return "  ".join(parts)
 
 
+def public_row(rec):
+    """What a query may show: known keys with the expected shapes. The file is editable by anyone
+    with write access, so free text in it is never passed on to the model or the chat."""
+    def number(v):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    def stamp(v):
+        return v if parse_iso(v) is not None else None
+
+    out = {}
+    for key in ("v", "duration_s", "tool_calls", "tool_errors"):
+        if key in rec:
+            out[key] = number(rec[key])
+    for key in ("job_id", "profile"):
+        if key in rec:
+            out[key] = ident(rec[key], None)
+    for key in ("started_at", "ended_at"):
+        if key in rec:
+            out[key] = stamp(rec[key])
+    sid = rec.get("session_id")
+    if "session_id" in rec:
+        out["session_id"] = sid if isinstance(sid, str) and _SESSION_ID.fullmatch(sid) else None
+    if "outcome" in rec:
+        out["outcome"] = rec["outcome"] if rec["outcome"] in OUTCOMES else "unknown"
+    if rec.get("cause") in CAUSES:
+        out["cause"] = rec["cause"]
+    if isinstance(rec.get("tools"), list):
+        out["tools"] = [ident(t) for t in rec["tools"][:MAX_TOOLS + 1]]
+    if isinstance(rec.get("tool_stats"), dict):
+        out["tool_stats"] = {
+            ident(name): {"calls": number(v.get("calls")), "errors": number(v.get("errors"))}
+            for name, v in list(rec["tool_stats"].items())[:MAX_TOOLS + 1] if isinstance(v, dict)}
+    return out
+
+
 HELP = ("/receipts last [n]       - most recent receipts (default 10, max 200)\n"
         "/receipts job <id>       - up to 50 receipts for one cron job\n"
         "/receipts suspicious [n] - silent_unchecked, silent_with_errors, incomplete, failed "
@@ -630,7 +688,7 @@ def run_command(store, raw_args):
         return HELP
     if not rows:
         return "No receipts."
-    return "\n".join(format_row(r) for r in rows)
+    return "\n".join(format_row(public_row(r)) for r in rows)
 
 
 def query_tool(store, args):
@@ -650,5 +708,5 @@ def query_tool(store, args):
         return {"error": f"unknown action {str(action)[:40]!r}; use last, job or suspicious"}
     # The toolset is not an operator-only access boundary. Do not return response text,
     # including reasons already on disk from older releases or explicit local opt-in.
-    metadata = [{key: value for key, value in row.items() if key != "reason"} for row in rows]
+    metadata = [public_row(row) for row in rows]
     return {"action": action, "count": len(metadata), "receipts": metadata}
