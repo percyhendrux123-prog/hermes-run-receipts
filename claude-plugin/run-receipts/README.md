@@ -102,12 +102,16 @@ It registers command hooks for six events: `SessionStart`, `PostToolUse`, `PostT
 
 Hook activity from subagents is ignored, so a subagent's tool calls are not added to the main session's counts. The parent's call to the `Agent` tool is counted like any other.
 
-Every hook catches its own exceptions, prints nothing and exits 0. It never blocks, approves, rewrites or adds output. A storage failure can leave a missing receipt or an open log that is later closed as `incomplete`. Finalizing a receipt takes a file lock, and the first complete receipt for a session wins.
+Every hook catches its own exceptions, prints nothing and exits 0. It never blocks, approves, rewrites or adds output. A storage failure can leave a missing receipt or an open log that is later closed as `incomplete`. Finalizing a receipt takes a file lock. If a finalize dies after writing the receipt, the next one recognises it and does not write it twice. A resumed session gets a new receipt. A half-written line left by a kill or a full disk is dropped, and the next line is written on its own.
 
-## Known gaps
+## Known limits
 
 These are differences from the Hermes plugin and limits of what Claude Code reports. I did not test anything not listed under "Tested" below.
 
+- **Changes to the files are not detected.** Anyone who can write the state directory, including the session's own `Bash` or `Write` tools, can edit, delete, reorder, truncate or invent receipts. There are no hashes or signatures. The plugin itself removes rows older than the keep window and lines it cannot parse.
+- **A missing receipt proves nothing.** A full disk, a hook that times out (5 to 12 seconds) or `python3` missing leaves no row or lower counts. Writes are not fsynced.
+- **Very large hook events.** An event over 64 MiB (a tool result of that size) is not counted.
+- **The directory mode is changed.** `RUN_RECEIPTS_DIR` is set to 0700, so point it at a folder used for nothing else.
 - **Every session gets a receipt, not only scheduled ones.** Hermes writes receipts only for cron runs and ignores interactive sessions. The hook events Claude Code sends do not say whether a session is headless, so this plugin records interactive sessions too. There is no job id; the session id is the key.
 - **No "silent" outcomes.** Hermes classifies a cron run by its silent marker. Claude Code has no such marker, so the outcomes above are different: they describe how the last turn ended and whether tools were called. The `completed_no_tools` outcome is the nearest to Hermes's `silent_unchecked`.
 - **`incomplete` is found by age, not by pairing.** Hermes finds an unfinished run when the same job starts again. Here, any session start closes open logs that have been quiet for 12 hours (`RUN_RECEIPTS_STALE_HOURS`). A session left idle longer than that and then resumed is closed as `incomplete`, and its later end writes nothing. A session killed with no later session start stays open (and is removed after `RUN_RECEIPTS_KEEP_DAYS`).

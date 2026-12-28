@@ -43,14 +43,14 @@ One JSON line per run in `receipts.jsonl`:
 
 - Metadata only by default. No tool arguments, tool results or prompts are recorded. Tool names that aren't identifier-shaped are stored as `unknown`.
 - `store_reason: true` opts in to keeping up to 200 characters of the final response on `silent_*` outcomes, with whitespace collapsed. This is potentially sensitive response text, not a redaction. It stays in the local receipt file: neither `/receipts` nor `run_receipts_query` displays it, even for rows from older releases. Turning the option off does not scrub old rows; they remain on disk until removed or pruned.
-- Writes use 0600 files inside a 0700 directory and tighten existing looser modes. Reads and writes refuse symlinked state directories or receipt files. Queries never create files or change modes.
+- Writes use 0600 files inside a 0700 directory and tighten existing looser modes, so point `state_dir` at a folder used for nothing else. Reads and writes refuse symlinked state directories or receipt files. Queries never create files or change modes.
 - No network, no subprocesses, no credentials, no telemetry.
 
 ## Install and configure
 
 ```sh
-hermes plugins install <this repo>     # or copy this directory to ~/.hermes/plugins/run-receipts
-hermes plugins enable run-receipts
+hermes plugins install percyhendrux123-prog/hermes-run-receipts --enable
+# or copy this directory to ~/.hermes/plugins/run-receipts, then: hermes plugins enable run-receipts
 ```
 
 Settings (under `plugins.entries.run-receipts.settings` in config.yaml, all optional):
@@ -69,17 +69,23 @@ In a session: `/receipts last [n]` and `/receipts suspicious [n]` default to 10 
 
 `suspicious` lists `silent_unchecked`, `silent_with_errors`, `incomplete` and `failed` from the last 7 days. A malformed outcome does not hide valid matches.
 
-Where the toolset is enabled, the read-only `run_receipts_query` returns receipt metadata as JSON (`action`: `last`, `job` with `job_id`, or `suspicious`). All actions accept optional `n` (1–200, default 50 for `job` and 10 otherwise). The tool can't write or delete anything. The plugin does not authenticate callers as operators.
+Where the toolset is enabled, the read-only `run_receipts_query` returns receipt metadata as JSON (`action`: `last`, `job` with `job_id`, or `suspicious`). All actions accept optional `n` (1–200, default 50 for `job` and 10 otherwise). Both query surfaces return only the fields shown in the example above, and drop or blank values that don't have the expected shape, so free text typed into the file is not passed on. The tool can't write or delete anything. The plugin does not authenticate callers as operators.
 
 ## How it works
 
 It registers four observer hooks: `on_session_start`, `post_tool_call`, `post_llm_call` and `on_session_end`. A session counts as a cron run when its platform is `cron` (that is how `cron/scheduler.py` builds the agent). Interactive sessions and delegated subagents (`platform="subagent"`) are ignored and nothing is written for them. The job id comes from Hermes's cron execution identity (`ctx.current_cron_execution()`), else from the `cron_<job>_<timestamp>` session id.
 
-Every hook catches its own exceptions, logs a warning and returns `None`. It never changes what is delivered and never adds or removes output. A storage failure can leave a missing receipt or a checkpoint to recover, but does not stop the job.
+Every hook catches its own exceptions, logs a warning and returns `None`. It never changes what is delivered and never adds or removes output. A storage failure can leave a missing receipt or a checkpoint to recover, but does not stop the job. A writer waits at most 10 seconds for the file lock and then gives up with a warning.
 
 Finalization and checkpoint cleanup share a writer lock. While the receipt is retained, the first complete receipt for a session wins. If cleanup fails after append, later runs continue and retry cleanup without emitting a second receipt. An already-final receipt can outlive `keep_days` until its leftover checkpoint can be removed. A complete receipt missing only its final newline is readable and kept; the next append or cleanup restores the newline. A torn fragment or a row that cannot be written as UTF-8 is discarded. Short writes are completed before the checkpoint is removed.
 
-## Not covered
+## Known limits
+
+- **Changes to the file are not detected.** Anyone who can write the state directory, including the agent's own terminal or file tools, can edit, delete, reorder or truncate receipts, or replace the file with made-up ones. There are no hashes or signatures, and queries give no warning.
+- **The plugin removes rows too.** On a write it drops receipts older than `keep_days`, rows it cannot parse and rows with no readable date.
+- **A missing receipt proves nothing.** A full disk, a busy lock, a killed process, a disabled or unloaded plugin, or a hook Hermes skips all leave no row or lower counts. Hermes abandons a hook after 30 seconds by default and skips it for the next minute. Writes are not fsynced, so a power cut can lose the latest ones.
+- **The local silence rule is older than Hermes's.** Hermes's matcher is used when it can be imported. The copy used otherwise does not treat damaged or code-wrapped markers (such as `[SILENT` or `` `[SILENT]` ``) or `[审核]` as silent, so such a run would be recorded as `delivered`.
+- **A session id change mid-run.** If Hermes compacts a cron session into a new session id, later calls and the end are not matched to the run, and it shows as `incomplete` the next time the job starts. From reading the code; not reproduced.
 
 - **Script-mode (`no_agent`) cron jobs.** `cron/scheduler.py` runs these as a bare subprocess (`_run_no_agent_job`): no agent, no session, so none of the session or tool hooks fire. Hermes exposes no plugin hook or event for them (`ctx.current_cron_execution()` is only a getter, and the `hermes:` event namespace has no cron events in the source I read). Many crons run this way, so most of them get no receipt. If Hermes later adds a cron-run hook, this plugin can use it.
 - **The script step of an agent job.** A job that has both a `script` and an agent run is covered for the agent part. The pre-run script's own exit status isn't recorded, and a `wakeAgent=false` skip never starts an agent, so it leaves no receipt.
@@ -96,9 +102,10 @@ Finalization and checkpoint cleanup share a writer lock. While the receipt is re
 
 ```sh
 python3 -m unittest discover -s tests
+python3 -m unittest discover -s claude-plugin/tests
 ```
 
-Stdlib only, no network, no Hermes install. Set `HERMES_AGENT_SRC` to a source checkout to compare the fallback against its gateway matcher. That optional test does not exercise the scheduler emitter. See `docs/EVIDENCE.md` for a `TMPDIR` example and the test scope.
+Stdlib only, no network, no Hermes install. Set `HERMES_AGENT_SRC` to a source checkout, in an environment with its dependencies, to compare the fallback against its gateway matcher; otherwise that test is skipped. That optional test does not exercise the scheduler emitter. See `docs/EVIDENCE.md` for a `TMPDIR` example and the test scope.
 
 ## Also for Claude Code
 

@@ -1,7 +1,7 @@
 {
   "name": "axiom-run-receipts",
   "description": "Private lifecycle receipts from Grok hook metadata; never stores arguments, results or text.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "Deploy Axiom"
   },
