@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -692,7 +693,8 @@ def public_row(rec):
     """What a query may show: known keys with the expected shapes. The file is editable by anyone
     with write access, so free text in it is never passed on to the model or the chat."""
     def number(v):
-        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        # 1e309 reads as infinity, which JSON can't carry
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
     def stamp(v):
         return v if parse_iso(v) is not None else None

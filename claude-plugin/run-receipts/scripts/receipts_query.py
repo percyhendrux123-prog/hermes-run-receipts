@@ -56,7 +56,7 @@ def main(argv):
             return fail(USAGE)
     except (ValueError, core.Refused, OSError) as exc:
         return fail(str(exc) if isinstance(exc, (ValueError, core.Refused)) else "could not read receipts")
-    print(json.dumps(result, indent=1))
+    print(json.dumps(result, indent=1, allow_nan=False))
     return 0
 
 

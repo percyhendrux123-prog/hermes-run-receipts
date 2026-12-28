@@ -11,6 +11,7 @@ Layout under the state directory:
 """
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -81,6 +82,10 @@ def ident(value):
     if isinstance(value, str) and IDENT.fullmatch(value):
         return value
     return "unknown"
+
+
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def iso(ts):
@@ -220,7 +225,7 @@ def record_start(base, session_id, source, now=None):
     ensure_state(base)
     path = _open_path(base, session_id)
     existing = os.path.lexists(path)
-    if existing and source == "compact":
+    if existing and source == "compact" and _closing(_json_lines(read_text(path)))[1] is None:
         return  # same session carrying on after compaction: keep its counts
     if existing:
         # A start for a session we never saw end: close the old record as incomplete.
@@ -310,32 +315,40 @@ def summarize(events, ended_at, end_reason, *, stop_is_observation=False):
     return receipt
 
 
+def _closing(events):
+    """(the events before the first closing note, that note or None)"""
+    for i, event in enumerate(events):
+        if event.get("e") == "closing" and _finite(event.get("t")):
+            return events[:i], event
+    return events, None
+
+
 def finalize(base, session_id, now, ended=True, end_reason=None, *, stop_is_observation=False):
     """Write the receipt for an open session and remove its event log. Idempotent."""
     path = _open_path(base, session_id)
     ensure_state(base)
     with _Lock(base):
-        text = read_text(path)
-        if not text and not os.path.lexists(path):
+        if not os.path.lexists(path):
             return None
-        events = _json_lines(text)
         # A "closing" note means an earlier finalize died part way: rebuild the same line from it,
         # so that a receipt it already appended is recognised and not written twice.
-        closing = next((e for e in events if e.get("e") == "closing"
-                        and isinstance(e.get("t"), (int, float))), None)
-        if closing:
-            now, ended, end_reason = closing["t"], bool(closing.get("ended")), closing.get("why")
-            stop_is_observation = bool(closing.get("obs"))
-        else:
+        retry = _closing(_json_lines(read_text(path)))[1] is not None
+        if not retry:
             why = end_reason if end_reason in END_REASONS else "other"
             _emit(base, session_id, {"e": "closing", "t": now, "ended": ended, "why": why,
                                      "obs": stop_is_observation})
+        # Read after the note is down. What stands before it is the receipt, this time and on a retry;
+        # a tool call that reports later belongs to no receipt.
+        events, closing = _closing(_json_lines(read_text(path)))
+        if closing:
+            now, ended, end_reason = closing["t"], bool(closing.get("ended")), closing.get("why")
+            stop_is_observation = bool(closing.get("obs"))
         receipt = summarize(events, now if ended else None, end_reason, stop_is_observation=stop_is_observation)
         if receipt["session_id"] is None:
             receipt["session_id"] = safe_session_id(session_id)
         target = os.path.join(base, "receipts.jsonl")
         line = json.dumps(receipt, separators=(",", ":"))
-        if not (closing and line in read_text(target).split("\n")):
+        if not (retry and line in read_text(target).split("\n")):
             append_line(target, line)
         try:
             os.unlink(path)
@@ -421,8 +434,8 @@ def clean(row):
     for key in ("session_id", "source", "started_at", "ended_at", "end_reason", "outcome", "cause"):
         if key in out and not isinstance(out[key], (str, type(None))):
             del out[key]
-    for key in ("tool_calls", "tool_errors", "duration_s"):
-        if key in out and (isinstance(out[key], bool) or not isinstance(out[key], (int, float))):
+    for key in ("v", "tool_calls", "tool_errors", "duration_s"):
+        if key in out and not _finite(out[key]):  # 1e309 reads as infinity, which JSON can't carry
             del out[key]
     if "tools" in out:
         tools = out["tools"]

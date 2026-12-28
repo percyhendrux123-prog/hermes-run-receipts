@@ -244,6 +244,19 @@ class DetectionTests(Base):
         self.assertFalse(os.path.exists(os.path.join(self.state, "open")) and
                          os.listdir(os.path.join(self.state, "open")))
 
+    def test_numbers_strict_json_cannot_carry_come_back_as_nothing(self):
+        self.run_cron()
+        path = os.path.join(self.state, "receipts.jsonl")
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write('{"outcome":"delivered","duration_s":1e309,"tool_calls":NaN,"tool_stats":{"x":{"calls":-1e309,"errors":0}}}\n')
+
+        def refuse(name):
+            raise AssertionError(name)
+
+        out = json.loads(self.ctx.tools["run_receipts_query"][1]({"action": "last", "n": 1}), parse_constant=refuse)
+        self.assertIsNone(out["receipts"][0]["duration_s"])
+        self.assertEqual(out["receipts"][0]["tool_stats"], {"x": {"calls": None, "errors": 0}})
+
     def test_platform_cron_with_opaque_session_id(self):
         self.run_cron(sid="local-5f3a9c", platform="cron", tools=[("terminal", "ok")], response="[SILENT]")
         (r,) = self.receipts()

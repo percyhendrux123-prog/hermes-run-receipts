@@ -580,6 +580,53 @@ class TestHardening(Base):
         self.assertEqual(len(self.rows()), 1)
         self.assertEqual(os.listdir(os.path.join(self.state, "open")), [])
 
+    def test_a_tool_that_reports_after_the_receipt_does_not_make_a_second_one(self):
+        now = time.time()
+        core.record_start(self.state, "a", "startup", now)
+        core.record_tool(self.state, "a", "Read", failed=False)
+        core.record_stop(self.state, "a", "Finished", now + 1)
+        with mock.patch.object(core.os, "unlink", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                core.finalize(self.state, "a", now + 2)
+        core.record_tool(self.state, "a", "Read", failed=True)
+        core.finalize(self.state, "a", now + 9)
+        self.assertEqual([(r["tool_calls"], r["tool_errors"]) for r in self.rows()], [(1, 0)])
+        self.assertEqual(os.listdir(os.path.join(self.state, "open")), [])
+
+    def test_a_tool_that_reports_while_the_receipt_is_written_counts_the_same_on_a_retry(self):
+        now, emit = time.time(), core._emit
+
+        def late(base, session_id, event, create=False):  # it lands just before the closing note
+            if event["e"] == "closing":
+                emit(base, session_id, {"e": "tool", "n": "Read", "x": 0})
+            return emit(base, session_id, event, create=create)
+
+        core.record_start(self.state, "a", "startup", now)
+        with mock.patch.object(core, "_emit", late), mock.patch.object(core.os, "unlink", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                core.finalize(self.state, "a", now + 2)
+        core.finalize(self.state, "a", now + 9)
+        self.assertEqual([r["tool_calls"] for r in self.rows()], [1])
+
+    def test_a_session_that_goes_on_after_a_failed_close_is_counted_from_there(self):
+        now = time.time()
+        core.record_start(self.state, "a", "startup", now)
+        with mock.patch.object(core.os, "unlink", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                core.finalize(self.state, "a", now + 2)
+        core.record_start(self.state, "a", "compact", now + 3)
+        core.record_tool(self.state, "a", "Read", failed=False)
+        core.finalize(self.state, "a", now + 9)
+        self.assertEqual([r["tool_calls"] for r in self.rows()], [0, 1])
+
+    def test_numbers_strict_json_cannot_carry_are_left_out(self):
+        os.makedirs(self.state)
+        with open(self.file, "w", encoding="utf-8") as handle:
+            handle.write('{"v":{"x":"%s"},"session_id":"ok","outcome":"completed","duration_s":1e309,"tool_calls":-1e309,"tool_errors":NaN}\n' % CANARY)
+        out = core.query(self.state, "last")
+        self.assertEqual(out["receipts"], [{"session_id": "ok", "outcome": "completed"}])
+        json.dumps(out, allow_nan=False)
+
     def test_resumed_session_still_gets_its_own_receipt(self):
         now = time.time()
         for start_at in (now - 100, now - 50):

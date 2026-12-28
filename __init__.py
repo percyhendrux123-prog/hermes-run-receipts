@@ -113,7 +113,7 @@ class Recorder:
 
     def tool(self, args, **_):
         store, _s = self.store()
-        return json.dumps(core.query_tool(store, args), ensure_ascii=False)
+        return json.dumps(core.query_tool(store, args), ensure_ascii=False, allow_nan=False)
 
 
 def _fail_open(name, fn):
