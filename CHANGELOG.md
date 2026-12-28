@@ -9,6 +9,7 @@ Hermes plugin:
 - A full disk when a run starts no longer loses that run's receipt.
 - `/receipts` and `run_receipts_query` return only known fields with expected shapes.
 - Temp files left by a killed write are removed.
+- The built-in copy of the silence rule matches Hermes 1.1.1: cut-off, misspelled and code-wrapped markers count as silent.
 
 Claude Code and Grok Build ports:
 

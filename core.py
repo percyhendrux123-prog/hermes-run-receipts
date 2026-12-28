@@ -43,17 +43,25 @@ _IDENT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,79}$")
 _CRON_SID = re.compile(r"^cron_(?P<job>.+)_\d{8}_\d{6}$")
 
 # --- upstream silence / failure rules ---------------------------------------
-# Copied from cron/scheduler.py + gateway/response_filters.py (Hermes 2026-11).
+# Copied from cron/scheduler.py + gateway/response_filters.py (Hermes 1.1.1).
 # Used only when the host modules cannot be imported at runtime.
 SILENT_MARKER = "[SILENT]"
 CRON_FAILURE_MARKER = "[CRON_FAILURE]"
-_SILENT_MARKERS = frozenset({"[SILENT]", "SILENT", "NO_REPLY", "NO REPLY", "[静默]", "静默", "[沉默]", "沉默"})
+_SILENT_MARKERS = frozenset({"[SILENT]", "SILENT", "NO_REPLY", "NO REPLY", "[静默]", "静默", "[沉默]", "沉默",
+                             "[审核]", "审核"})
 _BRACKETED = tuple(sorted(m for m in _SILENT_MARKERS if m.startswith("[")))
 _MARKER_LENGTH_CAP = 64
+_DAMAGED = re.compile(r"\[\s*([^\s\[\]]*)\s*(\]?)")
+
+
+def _strip_format(text):
+    """Drop invisible format characters (zero-width, bidi, BOM)."""
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
 
 
 def _canon(text):
-    return " ".join(text.strip().upper().split())
+    text = " ".join(_strip_format(text).strip().upper().split())
+    return text.replace("[ ", "[").replace(" ]", "]")  # blanks were just collapsed to one
 
 
 def _edge_punct(ch):
@@ -82,14 +90,64 @@ def _fallback_is_intentional(response):
     return any(c in _SILENT_MARKERS for c in _candidates(response))
 
 
+def _strip_code_wrap(text: str) -> str:
+    """Peel a whole-value markdown code fence, then symmetric inline backtick runs."""
+    t = text.strip()
+    if t.startswith("```") and t.endswith("```") and len(t) >= 6:
+        inner = t[3:-3]
+        # Everything up to the first newline is the fence info string (```, ```text, ...).
+        if "\n" in inner:
+            inner = inner.split("\n", 1)[1]
+        t = inner.strip()
+    while len(t) >= 2 and t[0] == "`" and t[-1] == "`":
+        t = t.strip("`").strip()
+    return t
+
+
+def _strip_leading_code_span(text):
+    """The content of a code span that opens the text; a span that crosses a line is a block."""
+    if not text.startswith("`"):
+        return text
+    run = len(text) - len(text.lstrip("`"))
+    close = text.find("`" * run, run)
+    return text[run:close].strip() if close != -1 and "\n" not in text[run:close] else text
+
+
+def _within_one_edit(a, b):
+    """One dropped, extra, replaced or swapped letter at most."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diffs = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        return len(diffs) <= 1 or (len(diffs) == 2 and diffs[1] == diffs[0] + 1
+                                   and a[diffs[0]] == b[diffs[1]] and a[diffs[1]] == b[diffs[0]])
+    short, long = sorted((a, b), key=len)
+    return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
+def _is_damaged_marker(text):
+    """A whole reply that is ``[SILENT]`` cut off or misspelled by one letter."""
+    form = unicodedata.normalize("NFKC", _strip_format(text)).casefold()
+    form = _strip_edges(_strip_code_wrap(form))
+    if len(form) > _MARKER_LENGTH_CAP:
+        return False
+    shape = _DAMAGED.fullmatch(form)
+    if not shape:
+        return False
+    letters, closed = shape.groups()
+    return (not closed and "silent".startswith(letters)) or _within_one_edit(letters, "silent")
+
+
 def _fallback_is_silent(response):
     """Copy of gateway.response_filters.is_autonomous_silence_response."""
-    stripped = response.strip() if isinstance(response, str) else ""
+    stripped = _strip_format(response).strip() if isinstance(response, str) else ""
     if not stripped:
         return False
     lines = [ln for ln in stripped.splitlines() if ln.strip()]
-    return stripped.upper().startswith(_BRACKETED) or any(
-        _fallback_is_intentional(c) for c in (stripped, lines[0], lines[-1]))
+    return (_canon(_strip_leading_code_span(stripped)).startswith(_BRACKETED)
+            or _is_damaged_marker(stripped)
+            or any(_fallback_is_intentional(c) or _fallback_is_intentional(_strip_code_wrap(c))
+                   for c in (stripped, lines[0], lines[-1])))
 
 
 def _fallback_failure(text):

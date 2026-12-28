@@ -976,9 +976,10 @@ class HardeningTests(Base):
 class SilentRuleTests(unittest.TestCase):
     SAMPLES = ["[SILENT]", "[silent]", "SILENT", "NO_REPLY", "no reply", "[SILENT] nothing new", "Nothing.\n[SILENT]",
                "Nothing.\n\nNO_REPLY\n", "[静默]", "静默。", "*NO_REPLY*", "I said [SILENT] mid sentence",
-               "Silent retry succeeded", "", "   ", "report\nmore report", None, 5]
-    # Newer Hermes also reads damaged or code-wrapped markers ("[SILENT", "`[SILENT]`") as silent.
-    # The local copy does not; README "Known limits" says so.
+               "Silent retry succeeded", "", "   ", "report\nmore report", None, 5,
+               "[SILENT", "[", "[S", "[SLENT]", "[SLIENT]", "[ SILENT ]", "[\u200bSILENT]", "`[SILENT]`", "```\n[SILENT]\n```",
+               "`[SILENT]` nothing new", "[审核]", "审核", "[URGENT]", "[SILVER]", "[SLENT] extra words",
+               "```\n[SILENT]\nx = 1\n```", "[SI] LENT", "Use `[SILENT]` here", "" .join(["["] * 70)]
 
     def test_fallback_matches_staged_gateway_matcher_when_present(self):
         source = os.environ.get("HERMES_AGENT_SRC")  # opt in: never read an installed Hermes by default
@@ -997,8 +998,10 @@ class SilentRuleTests(unittest.TestCase):
             self.assertEqual(core._fallback_is_silent(s), up.is_autonomous_silence_response(s), repr(s))
 
     def test_fallback_known_answers(self):
-        yes = ["[SILENT]", "NO_REPLY", "[SILENT] nothing new", "Nothing.\n[SILENT]", "静默。"]
-        no = ["I said [SILENT] mid sentence", "Silent retry succeeded", "", "report\nmore report", "[SILENT"]
+        yes = ["[SILENT]", "NO_REPLY", "[SILENT] nothing new", "Nothing.\n[SILENT]", "静默。",
+               "[SILENT", "[", "[SLENT]", "[ SILENT ]", "[\u200bSILENT]", "`[SILENT]`", "```\n[SILENT]\n```", "[审核]"]
+        no = ["I said [SILENT] mid sentence", "Silent retry succeeded", "", "report\nmore report",
+              "[URGENT]", "[SILVER]", "[SLENT] extra words", "Use `[SILENT]` here"]
         for s in yes:
             self.assertTrue(core._fallback_is_silent(s), s)
         for s in no:
