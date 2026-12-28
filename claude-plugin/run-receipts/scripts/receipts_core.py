@@ -39,7 +39,7 @@ RECEIPT_KEYS = ("v", "session_id", "source", "started_at", "ended_at", "duration
 
 DEFAULT_KEEP_DAYS = 30
 DEFAULT_STALE_HOURS = 12.0
-MAX_STDIN = 1 << 20
+MAX_STDIN = 64 << 20  # hook events carry whole tool results
 
 
 class Refused(Exception):
@@ -78,7 +78,7 @@ def stale_hours():
 
 def ident(value):
     """Identifier-shaped strings only; anything else becomes 'unknown'."""
-    if isinstance(value, str) and IDENT.match(value):
+    if isinstance(value, str) and IDENT.fullmatch(value):
         return value
     return "unknown"
 
@@ -97,14 +97,14 @@ def parse_iso(text):
 
 def file_key(session_id):
     """Safe file stem for a session; hashed when the id is not filename-safe."""
-    if isinstance(session_id, str) and SESSION.match(session_id):
+    if isinstance(session_id, str) and SESSION.fullmatch(session_id):
         return session_id
     digest = hashlib.sha256(str(session_id).encode("utf-8", "replace")).hexdigest()[:24]
     return "h-" + digest
 
 
 def safe_session_id(session_id):
-    return session_id if isinstance(session_id, str) and SESSION.match(session_id) else None
+    return session_id if isinstance(session_id, str) and SESSION.fullmatch(session_id) else None
 
 
 # ---------------------------------------------------------------- safe file access
@@ -138,7 +138,7 @@ def _write_all(fd, data):
 
 def append_line(path, text, create=True):
     """Append one line (0600, no symlinks). Returns False when create=False and the file is absent."""
-    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+    flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW
     if create:
         flags |= os.O_CREAT
     try:
@@ -149,7 +149,10 @@ def append_line(path, text, create=True):
         return False
     try:
         os.fchmod(fd, 0o600)
-        _write_all(fd, (text + "\n").encode("utf-8"))
+        # A killed or out-of-space write can leave half a line; do not glue this one onto it.
+        size = os.fstat(fd).st_size
+        start = "\n" if size and os.pread(fd, 1, size - 1) != b"\n" else ""
+        _write_all(fd, (start + text + "\n").encode("utf-8"))
     finally:
         os.close(fd)
     return True
@@ -194,7 +197,7 @@ def _json_lines(text):
             continue
         try:
             row = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(row, dict):
             rows.append(row)
@@ -316,10 +319,24 @@ def finalize(base, session_id, now, ended=True, end_reason=None, *, stop_is_obse
         if not text and not os.path.lexists(path):
             return None
         events = _json_lines(text)
+        # A "closing" note means an earlier finalize died part way: rebuild the same line from it,
+        # so that a receipt it already appended is recognised and not written twice.
+        closing = next((e for e in events if e.get("e") == "closing"
+                        and isinstance(e.get("t"), (int, float))), None)
+        if closing:
+            now, ended, end_reason = closing["t"], bool(closing.get("ended")), closing.get("why")
+            stop_is_observation = bool(closing.get("obs"))
+        else:
+            why = end_reason if end_reason in END_REASONS else "other"
+            _emit(base, session_id, {"e": "closing", "t": now, "ended": ended, "why": why,
+                                     "obs": stop_is_observation})
         receipt = summarize(events, now if ended else None, end_reason, stop_is_observation=stop_is_observation)
         if receipt["session_id"] is None:
             receipt["session_id"] = safe_session_id(session_id)
-        append_line(os.path.join(base, "receipts.jsonl"), json.dumps(receipt, separators=(",", ":")))
+        target = os.path.join(base, "receipts.jsonl")
+        line = json.dumps(receipt, separators=(",", ":"))
+        if not (closing and line in read_text(target).split("\n")):
+            append_line(target, line)
         try:
             os.unlink(path)
         except FileNotFoundError:
@@ -363,7 +380,7 @@ def prune(base, now):
                 continue
             try:
                 row = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 dropped = True
                 continue
             when = None

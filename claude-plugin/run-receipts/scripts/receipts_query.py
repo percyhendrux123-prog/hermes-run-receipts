@@ -43,7 +43,7 @@ def main(argv):
                 return fail(USAGE)
             result = core.query(core.state_dir(), action, n=parse_n(rest[0] if rest else None))
         elif action == "session":
-            if not 1 <= len(rest) <= 2 or not core.SESSION.match(rest[0]):
+            if not 1 <= len(rest) <= 2 or not core.SESSION.fullmatch(rest[0]):
                 return fail(USAGE)
             result = core.query(core.state_dir(), "session", session_id=rest[0],
                                 n=parse_n(rest[1] if len(rest) > 1 else None))
