@@ -587,6 +587,21 @@ class TestHardening(Base):
             core.finalize(self.state, "a", start_at + 10)
         self.assertEqual(len(self.rows()), 2)
 
+    def test_two_identical_sessions_both_get_a_receipt(self):
+        now = time.time()
+        for _ in range(2):
+            core.record_start(self.state, "a", "resume", now)
+            core.finalize(self.state, "a", now + 1)
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_end_reason_text_is_not_written_into_the_open_log(self):
+        core.record_start(self.state, "a", "startup")
+        with mock.patch.object(core.os, "unlink", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                core.finalize(self.state, "a", time.time(), end_reason=CANARY)
+        with open(os.path.join(self.state, "open", "a.jsonl")) as handle:
+            self.assertNotIn(CANARY, handle.read())
+
     def test_full_disk_on_finalize_keeps_the_open_log(self):
         core.record_start(self.state, "a", "startup")
         with mock.patch.object(core.os, "write", side_effect=OSError(28, "No space left on device")):

@@ -941,6 +941,11 @@ class HardeningTests(Base):
         self.assertEqual([r["session_id"] for r in reversed(self.store().last(10))],
                          ["cron_a_20261121_090000", "cron_b_20261121_090100"])
 
+    def test_failing_to_close_earlier_runs_still_saves_this_ones_checkpoint(self):
+        with mock.patch.object(core.Store, "close_stale", side_effect=OSError(28, "No space left on device")):
+            self.ctx.hooks["on_session_start"](session_id=self.SID, platform="cron")
+        self.assertEqual([r["session_id"] for r in self.store().list_open()], [self.SID])
+
     def test_temp_files_from_a_killed_write_are_removed(self):
         self.run_cron()
         left = [os.path.join(self.state, ".tmp-dead"), os.path.join(self.state, "open", ".tmp-dead")]

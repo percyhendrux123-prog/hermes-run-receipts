@@ -65,3 +65,14 @@ $ claude plugin validate --strict .                            # Validation pass
 The 63 new tests run the real hook and query scripts as subprocesses with sample hook events: every outcome, multi-session separation, subagent events ignored, compaction and restart handling, stale-session recovery, pruning, 0600/0700 modes, symlink refusal, garbage input and unwritable directories (fail open, empty stdout), no canary text reaching disk, read-only queries, tampered-row filtering, manifest and hook-event checks.
 
 Live check: headless `claude -p` runs in a throwaway `CLAUDE_CONFIG_DIR`, plugin installed from this checkout. Receipts were written for a run with two Bash calls (`completed`), a run with no tools (`completed_no_tools`), and a run whose Bash call failed (`completed_with_errors`, 1 error). `claude -p "/axiom-run-receipts:receipts suspicious"` read the failed-call receipt back. `StopFailure`, interactive sessions and resumed sessions were not exercised live.
+
+## 0.1.1
+
+Run on macOS with Python 3.11, 3.12 and 3.13, locally, with a scratch `HOME` and no Hermes install.
+
+```
+$ python3 -m unittest discover -s tests                 # Ran 96 tests, OK (1 skipped)
+$ python3 -m unittest discover -s claude-plugin/tests   # Ran 80 tests, OK
+```
+
+The skipped test is the gateway matcher comparison, which now needs `HERMES_AGENT_SRC`. Against a Hermes 1.1.1 checkout the copied rule and Hermes differ on damaged and code-wrapped markers (see README, Known limits). Linux was not run locally.
