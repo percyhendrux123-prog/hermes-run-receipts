@@ -1,5 +1,5 @@
 name: run-receipts
-version: 0.1.0
+version: 0.1.1
 manifest_version: 2
 api_version: 1
 description: Writes one small receipt per agent-backed cron run, outside the job's own output - job id, session id, times, tool-call and tool-error counts, tool names, and an outcome (delivered, silent_checked, silent_unchecked, silent_with_errors, failed, incomplete). Observer only; fails open. No tool arguments or tool results are stored.

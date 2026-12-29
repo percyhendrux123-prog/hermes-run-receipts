@@ -63,22 +63,29 @@ class Recorder:
         except Exception:
             pass
         job_id = job_id or core.job_id_from_session(session_id)
-        closed = store.close_stale(job_id, session_id)
         run = core.new_run(session_id, job_id, self._profile, self._clock())
-        store.save_open(run)
+        # Track the run before touching disk: a full disk now must not cost the receipt at the end.
+        with self._lock:
+            self._active[session_id] = [run, store, None]
+        try:
+            closed = store.close_stale(job_id, session_id)
+        except Exception as exc:
+            log.warning("run-receipts closing earlier runs: %s", exc)
+            closed = []
         with self._lock:
             for sid in closed:
                 self._active.pop(sid, None)
-            self._active[session_id] = [run, store, None]
+        store.save_open(run)
 
     def post_tool_call(self, tool_name=None, session_id=None, status=None, result=None, **_):
-        with self._lock:
+        errored = core.result_is_error(status, result)
+        with self._lock:  # parallel tool calls report on separate threads
             slot = self._active.get(session_id)
-        if slot is None:
-            return
-        run, store, _resp = slot
-        core.count_tool(run, tool_name, core.result_is_error(status, result))
-        store.save_open(run)
+            if slot is None:
+                return
+            run, store, _resp = slot
+            core.count_tool(run, tool_name, errored)
+            store.save_open(run)
 
     def post_llm_call(self, session_id=None, assistant_response=None, **_):
         with self._lock:
@@ -106,7 +113,7 @@ class Recorder:
 
     def tool(self, args, **_):
         store, _s = self.store()
-        return json.dumps(core.query_tool(store, args), ensure_ascii=False)
+        return json.dumps(core.query_tool(store, args), ensure_ascii=False, allow_nan=False)
 
 
 def _fail_open(name, fn):

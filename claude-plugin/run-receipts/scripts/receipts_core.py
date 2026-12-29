@@ -11,6 +11,7 @@ Layout under the state directory:
 """
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -39,7 +40,7 @@ RECEIPT_KEYS = ("v", "session_id", "source", "started_at", "ended_at", "duration
 
 DEFAULT_KEEP_DAYS = 30
 DEFAULT_STALE_HOURS = 12.0
-MAX_STDIN = 1 << 20
+MAX_STDIN = 64 << 20  # hook events carry whole tool results
 
 
 class Refused(Exception):
@@ -78,9 +79,16 @@ def stale_hours():
 
 def ident(value):
     """Identifier-shaped strings only; anything else becomes 'unknown'."""
-    if isinstance(value, str) and IDENT.match(value):
+    if isinstance(value, str) and IDENT.fullmatch(value):
         return value
     return "unknown"
+
+
+def _finite(value):
+    """A number that other programs can read back: no infinity, no whole number past 2**53."""
+    if isinstance(value, int):
+        return not isinstance(value, bool) and abs(value) <= 2 ** 53
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def iso(ts):
@@ -97,14 +105,14 @@ def parse_iso(text):
 
 def file_key(session_id):
     """Safe file stem for a session; hashed when the id is not filename-safe."""
-    if isinstance(session_id, str) and SESSION.match(session_id):
+    if isinstance(session_id, str) and SESSION.fullmatch(session_id):
         return session_id
     digest = hashlib.sha256(str(session_id).encode("utf-8", "replace")).hexdigest()[:24]
     return "h-" + digest
 
 
 def safe_session_id(session_id):
-    return session_id if isinstance(session_id, str) and SESSION.match(session_id) else None
+    return session_id if isinstance(session_id, str) and SESSION.fullmatch(session_id) else None
 
 
 # ---------------------------------------------------------------- safe file access
@@ -138,7 +146,7 @@ def _write_all(fd, data):
 
 def append_line(path, text, create=True):
     """Append one line (0600, no symlinks). Returns False when create=False and the file is absent."""
-    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+    flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW
     if create:
         flags |= os.O_CREAT
     try:
@@ -149,7 +157,10 @@ def append_line(path, text, create=True):
         return False
     try:
         os.fchmod(fd, 0o600)
-        _write_all(fd, (text + "\n").encode("utf-8"))
+        # A killed or out-of-space write can leave half a line; do not glue this one onto it.
+        size = os.fstat(fd).st_size
+        start = "\n" if size and os.pread(fd, 1, size - 1) != b"\n" else ""
+        _write_all(fd, (start + text + "\n").encode("utf-8"))
     finally:
         os.close(fd)
     return True
@@ -194,7 +205,7 @@ def _json_lines(text):
             continue
         try:
             row = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(row, dict):
             rows.append(row)
@@ -217,7 +228,7 @@ def record_start(base, session_id, source, now=None):
     ensure_state(base)
     path = _open_path(base, session_id)
     existing = os.path.lexists(path)
-    if existing and source == "compact":
+    if existing and source == "compact" and _closing(_json_lines(read_text(path)))[1] is None:
         return  # same session carrying on after compaction: keep its counts
     if existing:
         # A start for a session we never saw end: close the old record as incomplete.
@@ -307,19 +318,41 @@ def summarize(events, ended_at, end_reason, *, stop_is_observation=False):
     return receipt
 
 
+def _closing(events):
+    """(the events before the first closing note, that note or None)"""
+    for i, event in enumerate(events):
+        if event.get("e") == "closing" and _finite(event.get("t")):
+            return events[:i], event
+    return events, None
+
+
 def finalize(base, session_id, now, ended=True, end_reason=None, *, stop_is_observation=False):
     """Write the receipt for an open session and remove its event log. Idempotent."""
     path = _open_path(base, session_id)
     ensure_state(base)
     with _Lock(base):
-        text = read_text(path)
-        if not text and not os.path.lexists(path):
+        if not os.path.lexists(path):
             return None
-        events = _json_lines(text)
+        # A "closing" note means an earlier finalize died part way: rebuild the same line from it,
+        # so that a receipt it already appended is recognised and not written twice.
+        retry = _closing(_json_lines(read_text(path)))[1] is not None
+        if not retry:
+            why = end_reason if end_reason in END_REASONS else "other"
+            _emit(base, session_id, {"e": "closing", "t": now, "ended": ended, "why": why,
+                                     "obs": stop_is_observation})
+        # Read after the note is down. What stands before it is the receipt, this time and on a retry;
+        # a tool call that reports later belongs to no receipt.
+        events, closing = _closing(_json_lines(read_text(path)))
+        if closing:
+            now, ended, end_reason = closing["t"], bool(closing.get("ended")), closing.get("why")
+            stop_is_observation = bool(closing.get("obs"))
         receipt = summarize(events, now if ended else None, end_reason, stop_is_observation=stop_is_observation)
         if receipt["session_id"] is None:
             receipt["session_id"] = safe_session_id(session_id)
-        append_line(os.path.join(base, "receipts.jsonl"), json.dumps(receipt, separators=(",", ":")))
+        target = os.path.join(base, "receipts.jsonl")
+        line = json.dumps(receipt, separators=(",", ":"))
+        if not (retry and line in read_text(target).split("\n")):
+            append_line(target, line)
         try:
             os.unlink(path)
         except FileNotFoundError:
@@ -363,7 +396,7 @@ def prune(base, now):
                 continue
             try:
                 row = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 dropped = True
                 continue
             when = None
@@ -404,8 +437,8 @@ def clean(row):
     for key in ("session_id", "source", "started_at", "ended_at", "end_reason", "outcome", "cause"):
         if key in out and not isinstance(out[key], (str, type(None))):
             del out[key]
-    for key in ("tool_calls", "tool_errors", "duration_s"):
-        if key in out and (isinstance(out[key], bool) or not isinstance(out[key], (int, float))):
+    for key in ("v", "tool_calls", "tool_errors", "duration_s"):
+        if key in out and not _finite(out[key]):  # 1e309 reads as infinity, which JSON can't carry
             del out[key]
     if "tools" in out:
         tools = out["tools"]
@@ -417,7 +450,7 @@ def clean(row):
             for name, val in list(stats.items())[:200]:
                 if isinstance(val, dict):
                     c, e = val.get("calls"), val.get("errors")
-                    if isinstance(c, int) and isinstance(e, int) and not isinstance(c, bool):
+                    if isinstance(c, int) and isinstance(e, int) and _finite(c) and _finite(e):
                         cleaned[ident(name)] = {"calls": c, "errors": e}
         out["tool_stats"] = cleaned
     return out

@@ -14,15 +14,14 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 PLUGIN = os.path.join(os.path.dirname(HERE), "run-receipts")
 SCRIPTS = os.path.join(PLUGIN, "scripts")
 HOOK = os.path.join(SCRIPTS, "receipt_hook.py")
 QUERY = os.path.join(SCRIPTS, "receipts_query.py")
-SCRATCH = os.path.realpath(os.path.expanduser("~/.hermes/cache/scratch"))
-if not os.path.isdir(SCRATCH):
-    SCRATCH = os.path.realpath(tempfile.gettempdir())
+SCRATCH = os.path.realpath(tempfile.gettempdir())
 
 sys.path.insert(0, SCRIPTS)
 import receipts_core as core  # noqa: E402
@@ -552,6 +551,152 @@ class TestStateDir(Base):
         self.assertTrue(os.path.exists(os.path.join(self.tmp, ".claude", "run-receipts", "receipts.jsonl")))
 
 
+class TestHardening(Base):
+    def rows(self):
+        return core.load_receipts(self.state)
+
+    def test_torn_receipt_line_does_not_swallow_the_next_receipt(self):
+        core.record_start(self.state, "a", "startup")
+        core.finalize(self.state, "a", time.time())
+        with open(self.file, "a") as handle:
+            handle.write('{"v":1,"session_id":"torn')
+        core.record_start(self.state, "b", "startup")
+        core.finalize(self.state, "b", time.time())
+        self.assertEqual([r["session_id"] for r in self.rows()], ["a", "b"])
+
+    def test_torn_event_does_not_swallow_the_next_event(self):
+        core.record_start(self.state, "a", "startup")
+        with open(os.path.join(self.state, "open", "a.jsonl"), "a") as handle:
+            handle.write('{"e":"to')
+        core.record_tool(self.state, "a", "Bash", failed=True)
+        self.assertEqual(core.finalize(self.state, "a", time.time())["tool_errors"], 1)
+
+    def test_killed_after_the_append_does_not_write_a_second_receipt(self):
+        core.record_start(self.state, "a", "startup")
+        with mock.patch.object(core.os, "unlink", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                core.finalize(self.state, "a", time.time())
+        core.finalize(self.state, "a", time.time() + 5)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(os.listdir(os.path.join(self.state, "open")), [])
+
+    def test_a_tool_that_reports_after_the_receipt_does_not_make_a_second_one(self):
+        now = time.time()
+        core.record_start(self.state, "a", "startup", now)
+        core.record_tool(self.state, "a", "Read", failed=False)
+        core.record_stop(self.state, "a", "Finished", now + 1)
+        with mock.patch.object(core.os, "unlink", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                core.finalize(self.state, "a", now + 2)
+        core.record_tool(self.state, "a", "Read", failed=True)
+        core.finalize(self.state, "a", now + 9)
+        self.assertEqual([(r["tool_calls"], r["tool_errors"]) for r in self.rows()], [(1, 0)])
+        self.assertEqual(os.listdir(os.path.join(self.state, "open")), [])
+
+    def test_a_tool_that_reports_while_the_receipt_is_written_counts_the_same_on_a_retry(self):
+        now, emit = time.time(), core._emit
+
+        def late(base, session_id, event, create=False):  # it lands just before the closing note
+            if event["e"] == "closing":
+                emit(base, session_id, {"e": "tool", "n": "Read", "x": 0})
+            return emit(base, session_id, event, create=create)
+
+        core.record_start(self.state, "a", "startup", now)
+        with mock.patch.object(core, "_emit", late), mock.patch.object(core.os, "unlink", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                core.finalize(self.state, "a", now + 2)
+        core.finalize(self.state, "a", now + 9)
+        self.assertEqual([r["tool_calls"] for r in self.rows()], [1])
+
+    def test_a_session_that_goes_on_after_a_failed_close_is_counted_from_there(self):
+        now = time.time()
+        core.record_start(self.state, "a", "startup", now)
+        with mock.patch.object(core.os, "unlink", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                core.finalize(self.state, "a", now + 2)
+        core.record_start(self.state, "a", "compact", now + 3)
+        core.record_tool(self.state, "a", "Read", failed=False)
+        core.finalize(self.state, "a", now + 9)
+        self.assertEqual([r["tool_calls"] for r in self.rows()], [0, 1])
+
+    def test_numbers_strict_json_cannot_carry_are_left_out(self):
+        os.makedirs(self.state)
+        with open(self.file, "w", encoding="utf-8") as handle:
+            handle.write('{"v":{"x":"%s"},"session_id":"ok","outcome":"completed","duration_s":1e309,"tool_calls":-1e309,"tool_errors":NaN,"tool_stats":{"Bash":{"calls":1%s,"errors":0}}}\n' % (CANARY, "0" * 400))
+            handle.write('{"session_id":"next","outcome":"completed","duration_s":1%s}\n' % ("0" * 400))
+        out = core.query(self.state, "last")
+        self.assertEqual(out["receipts"].pop(0), {"session_id": "next", "outcome": "completed"})
+        self.assertEqual(out["receipts"], [{"session_id": "ok", "outcome": "completed", "tool_stats": {}}])
+        json.dumps(out, allow_nan=False)
+
+    def test_resumed_session_still_gets_its_own_receipt(self):
+        now = time.time()
+        for start_at in (now - 100, now - 50):
+            core.record_start(self.state, "a", "resume", start_at)
+            core.finalize(self.state, "a", start_at + 10)
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_two_identical_sessions_both_get_a_receipt(self):
+        now = time.time()
+        for _ in range(2):
+            core.record_start(self.state, "a", "resume", now)
+            core.finalize(self.state, "a", now + 1)
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_end_reason_text_is_not_written_into_the_open_log(self):
+        core.record_start(self.state, "a", "startup")
+        with mock.patch.object(core.os, "unlink", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                core.finalize(self.state, "a", time.time(), end_reason=CANARY)
+        with open(os.path.join(self.state, "open", "a.jsonl")) as handle:
+            self.assertNotIn(CANARY, handle.read())
+
+    def test_full_disk_on_finalize_keeps_the_open_log(self):
+        core.record_start(self.state, "a", "startup")
+        with mock.patch.object(core.os, "write", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                core.finalize(self.state, "a", time.time())
+        core.finalize(self.state, "a", time.time())
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_finalize_waits_for_the_writer_lock(self):
+        import fcntl
+        import threading
+        core.record_start(self.state, "a", "startup")
+        fd = os.open(os.path.join(self.state, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        thread = threading.Thread(target=core.finalize, args=(self.state, "a", time.time()), daemon=True)
+        thread.start()
+        thread.join(0.5)
+        waited = thread.is_alive() and not os.path.exists(self.file)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        thread.join(5)
+        self.assertTrue(waited)
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_a_large_tool_result_is_still_counted(self):
+        self.hook(start())
+        big = tool("Read")
+        big["tool_response"] = "x" * (3 << 20)
+        self.hook(big)
+        self.hook(end())
+        self.assertEqual(self.rows()[0]["tool_calls"], 1)
+
+    def test_ids_with_a_newline_are_refused(self):
+        self.assertIsNone(core.safe_session_id("abc\n"))
+        self.assertEqual(core.ident("Bash\n"), "unknown")
+
+    def test_deeply_nested_line_does_not_stop_reads_or_writes(self):
+        os.makedirs(self.state, 0o700)
+        with open(self.file, "w") as handle:
+            handle.write("[" * 200000 + "\n")
+        self.assertEqual(self.rows(), [])
+        core.record_start(self.state, "a", "startup")
+        core.finalize(self.state, "a", time.time())
+        self.assertEqual(len(self.rows()), 1)
+
+
 class TestPackaging(unittest.TestCase):
     def load(self, *parts):
         with open(os.path.join(PLUGIN, *parts), encoding="utf-8") as handle:
@@ -561,7 +706,7 @@ class TestPackaging(unittest.TestCase):
         manifest = self.load(".claude-plugin", "plugin.json")
         self.assertEqual(manifest["name"], "axiom-run-receipts")
         self.assertEqual(manifest["displayName"], "Run Receipts")
-        self.assertEqual(manifest["version"], "0.1.0")
+        self.assertEqual(manifest["version"], "0.1.1")
         self.assertEqual(manifest["license"], "MIT")
         self.assertEqual(manifest["author"], {"name": "Deploy Axiom"})
         self.assertTrue(os.path.exists(os.path.join(PLUGIN, ".claude-plugin", "icon.png")))

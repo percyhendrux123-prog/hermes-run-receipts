@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -33,23 +34,35 @@ SUSPICIOUS_DAYS = 7
 REASON_MAX = 200
 MAX_TOOLS = 200
 DEFAULT_KEEP_DAYS = 30
+LOCK_TIMEOUT_S = 10  # under Hermes's 30 s hook limit: give up rather than hold the job
+
+CAUSES = ("agent_failed", "interrupted", "not_completed", "failure_marker", "empty_response", "no_end_seen")
+_SESSION_ID = re.compile(r"[A-Za-z0-9_.:@+/-]{1,200}")
 
 _IDENT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,79}$")
 # Fallback session-id convention from cron/scheduler.py: f"cron_{job_id}_{YYYYmmdd_HHMMSS}".
 _CRON_SID = re.compile(r"^cron_(?P<job>.+)_\d{8}_\d{6}$")
 
 # --- upstream silence / failure rules ---------------------------------------
-# Copied from cron/scheduler.py + gateway/response_filters.py (Hermes 2026-11).
+# Copied from cron/scheduler.py + gateway/response_filters.py (Hermes 1.1.1).
 # Used only when the host modules cannot be imported at runtime.
 SILENT_MARKER = "[SILENT]"
 CRON_FAILURE_MARKER = "[CRON_FAILURE]"
-_SILENT_MARKERS = frozenset({"[SILENT]", "SILENT", "NO_REPLY", "NO REPLY", "[静默]", "静默", "[沉默]", "沉默"})
+_SILENT_MARKERS = frozenset({"[SILENT]", "SILENT", "NO_REPLY", "NO REPLY", "[静默]", "静默", "[沉默]", "沉默",
+                             "[审核]", "审核"})
 _BRACKETED = tuple(sorted(m for m in _SILENT_MARKERS if m.startswith("[")))
 _MARKER_LENGTH_CAP = 64
+_DAMAGED = re.compile(r"\[\s*([^\s\[\]]*)\s*(\]?)")
+
+
+def _strip_format(text):
+    """Drop invisible format characters (zero-width, bidi, BOM)."""
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
 
 
 def _canon(text):
-    return " ".join(text.strip().upper().split())
+    text = " ".join(_strip_format(text).strip().upper().split())
+    return text.replace("[ ", "[").replace(" ]", "]")  # blanks were just collapsed to one
 
 
 def _edge_punct(ch):
@@ -78,14 +91,64 @@ def _fallback_is_intentional(response):
     return any(c in _SILENT_MARKERS for c in _candidates(response))
 
 
+def _strip_code_wrap(text: str) -> str:
+    """Peel a whole-value markdown code fence, then symmetric inline backtick runs."""
+    t = text.strip()
+    if t.startswith("```") and t.endswith("```") and len(t) >= 6:
+        inner = t[3:-3]
+        # Everything up to the first newline is the fence info string (```, ```text, ...).
+        if "\n" in inner:
+            inner = inner.split("\n", 1)[1]
+        t = inner.strip()
+    while len(t) >= 2 and t[0] == "`" and t[-1] == "`":
+        t = t.strip("`").strip()
+    return t
+
+
+def _strip_leading_code_span(text):
+    """The content of a code span that opens the text; a span that crosses a line is a block."""
+    if not text.startswith("`"):
+        return text
+    run = len(text) - len(text.lstrip("`"))
+    close = text.find("`" * run, run)
+    return text[run:close].strip() if close != -1 and "\n" not in text[run:close] else text
+
+
+def _within_one_edit(a, b):
+    """One dropped, extra, replaced or swapped letter at most."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diffs = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        return len(diffs) <= 1 or (len(diffs) == 2 and diffs[1] == diffs[0] + 1
+                                   and a[diffs[0]] == b[diffs[1]] and a[diffs[1]] == b[diffs[0]])
+    short, long = sorted((a, b), key=len)
+    return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
+def _is_damaged_marker(text):
+    """A whole reply that is ``[SILENT]`` cut off or misspelled by one letter."""
+    form = unicodedata.normalize("NFKC", _strip_format(text)).casefold()
+    form = _strip_edges(_strip_code_wrap(form))
+    if len(form) > _MARKER_LENGTH_CAP:
+        return False
+    shape = _DAMAGED.fullmatch(form)
+    if not shape:
+        return False
+    letters, closed = shape.groups()
+    return (not closed and "silent".startswith(letters)) or _within_one_edit(letters, "silent")
+
+
 def _fallback_is_silent(response):
     """Copy of gateway.response_filters.is_autonomous_silence_response."""
-    stripped = response.strip() if isinstance(response, str) else ""
+    stripped = _strip_format(response).strip() if isinstance(response, str) else ""
     if not stripped:
         return False
     lines = [ln for ln in stripped.splitlines() if ln.strip()]
-    return stripped.upper().startswith(_BRACKETED) or any(
-        _fallback_is_intentional(c) for c in (stripped, lines[0], lines[-1]))
+    return (_canon(_strip_leading_code_span(stripped)).startswith(_BRACKETED)
+            or _is_damaged_marker(stripped)
+            or any(_fallback_is_intentional(c) or _fallback_is_intentional(_strip_code_wrap(c))
+                   for c in (stripped, lines[0], lines[-1])))
 
 
 def _fallback_failure(text):
@@ -138,7 +201,7 @@ def failure_marker(response):
 def ident(value, default: "str | None" = "unknown"):
     """Identifier-shaped strings only; anything else is not stored."""
     value = value if isinstance(value, str) else ""
-    return value if _IDENT.match(value) else default
+    return value if _IDENT.fullmatch(value) else default
 
 
 def iso(ts):
@@ -290,13 +353,25 @@ class Store:
     def _lock(self):
         class _L:
             def __enter__(s):
-                Store._tlock.acquire()
+                deadline = time.monotonic() + LOCK_TIMEOUT_S
+                if not Store._tlock.acquire(timeout=LOCK_TIMEOUT_S):
+                    raise TimeoutError("receipt lock is busy")
+                s.fd = None
                 try:
                     self._ensure()
                     s.fd = os.open(self.dir / LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
                     os.fchmod(s.fd, 0o600)
-                    fcntl.flock(s.fd, fcntl.LOCK_EX)
+                    while True:
+                        try:
+                            fcntl.flock(s.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("receipt lock is busy") from None
+                            time.sleep(0.02)
                 except BaseException:
+                    if s.fd is not None:
+                        os.close(s.fd)
                     Store._tlock.release()
                     raise
                 return s
@@ -450,6 +525,13 @@ class Store:
                     p.unlink()
         except OSError:
             pass
+        # Every temp file is written under this lock, so any still here was left by a killed writer.
+        for folder in (self.dir, self.open_dir):
+            try:
+                for p in folder.glob(".tmp-*"):
+                    p.unlink()
+            except OSError:
+                pass
 
     def finalize(self, rec):
         with self._lock():
@@ -607,6 +689,44 @@ def format_row(rec):
     return "  ".join(parts)
 
 
+def public_row(rec):
+    """What a query may show: known keys with the expected shapes. The file is editable by anyone
+    with write access, so free text in it is never passed on to the model or the chat."""
+    def number(v):
+        # 1e309 reads as infinity, which JSON can't carry; a whole number past 2**53 is not a count
+        if isinstance(v, int):
+            return v if not isinstance(v, bool) and abs(v) <= 2 ** 53 else None
+        return v if isinstance(v, float) and math.isfinite(v) else None
+
+    def stamp(v):
+        return v if parse_iso(v) is not None else None
+
+    out = {}
+    for key in ("v", "duration_s", "tool_calls", "tool_errors"):
+        if key in rec:
+            out[key] = number(rec[key])
+    for key in ("job_id", "profile"):
+        if key in rec:
+            out[key] = ident(rec[key], None)
+    for key in ("started_at", "ended_at"):
+        if key in rec:
+            out[key] = stamp(rec[key])
+    sid = rec.get("session_id")
+    if "session_id" in rec:
+        out["session_id"] = sid if isinstance(sid, str) and _SESSION_ID.fullmatch(sid) else None
+    if "outcome" in rec:
+        out["outcome"] = rec["outcome"] if rec["outcome"] in OUTCOMES else "unknown"
+    if rec.get("cause") in CAUSES:
+        out["cause"] = rec["cause"]
+    if isinstance(rec.get("tools"), list):
+        out["tools"] = [ident(t) for t in rec["tools"][:MAX_TOOLS + 1]]
+    if isinstance(rec.get("tool_stats"), dict):
+        out["tool_stats"] = {
+            ident(name): {"calls": number(v.get("calls")), "errors": number(v.get("errors"))}
+            for name, v in list(rec["tool_stats"].items())[:MAX_TOOLS + 1] if isinstance(v, dict)}
+    return out
+
+
 HELP = ("/receipts last [n]       - most recent receipts (default 10, max 200)\n"
         "/receipts job <id>       - up to 50 receipts for one cron job\n"
         "/receipts suspicious [n] - silent_unchecked, silent_with_errors, incomplete, failed "
@@ -630,7 +750,7 @@ def run_command(store, raw_args):
         return HELP
     if not rows:
         return "No receipts."
-    return "\n".join(format_row(r) for r in rows)
+    return "\n".join(format_row(public_row(r)) for r in rows)
 
 
 def query_tool(store, args):
@@ -650,5 +770,5 @@ def query_tool(store, args):
         return {"error": f"unknown action {str(action)[:40]!r}; use last, job or suspicious"}
     # The toolset is not an operator-only access boundary. Do not return response text,
     # including reasons already on disk from older releases or explicit local opt-in.
-    metadata = [{key: value for key, value in row.items() if key != "reason"} for row in rows]
+    metadata = [public_row(row) for row in rows]
     return {"action": action, "count": len(metadata), "receipts": metadata}
