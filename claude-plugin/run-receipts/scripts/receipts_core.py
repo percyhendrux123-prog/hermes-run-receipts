@@ -85,7 +85,10 @@ def ident(value):
 
 
 def _finite(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A number that other programs can read back: no infinity, no whole number past 2**53."""
+    if isinstance(value, int):
+        return not isinstance(value, bool) and abs(value) <= 2 ** 53
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def iso(ts):
@@ -447,7 +450,7 @@ def clean(row):
             for name, val in list(stats.items())[:200]:
                 if isinstance(val, dict):
                     c, e = val.get("calls"), val.get("errors")
-                    if isinstance(c, int) and isinstance(e, int) and not isinstance(c, bool):
+                    if isinstance(c, int) and isinstance(e, int) and _finite(c) and _finite(e):
                         cleaned[ident(name)] = {"calls": c, "errors": e}
         out["tool_stats"] = cleaned
     return out

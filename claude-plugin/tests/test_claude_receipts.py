@@ -622,9 +622,11 @@ class TestHardening(Base):
     def test_numbers_strict_json_cannot_carry_are_left_out(self):
         os.makedirs(self.state)
         with open(self.file, "w", encoding="utf-8") as handle:
-            handle.write('{"v":{"x":"%s"},"session_id":"ok","outcome":"completed","duration_s":1e309,"tool_calls":-1e309,"tool_errors":NaN}\n' % CANARY)
+            handle.write('{"v":{"x":"%s"},"session_id":"ok","outcome":"completed","duration_s":1e309,"tool_calls":-1e309,"tool_errors":NaN,"tool_stats":{"Bash":{"calls":1%s,"errors":0}}}\n' % (CANARY, "0" * 400))
+            handle.write('{"session_id":"next","outcome":"completed","duration_s":1%s}\n' % ("0" * 400))
         out = core.query(self.state, "last")
-        self.assertEqual(out["receipts"], [{"session_id": "ok", "outcome": "completed"}])
+        self.assertEqual(out["receipts"].pop(0), {"session_id": "next", "outcome": "completed"})
+        self.assertEqual(out["receipts"], [{"session_id": "ok", "outcome": "completed", "tool_stats": {}}])
         json.dumps(out, allow_nan=False)
 
     def test_resumed_session_still_gets_its_own_receipt(self):

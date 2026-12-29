@@ -248,13 +248,14 @@ class DetectionTests(Base):
         self.run_cron()
         path = os.path.join(self.state, "receipts.jsonl")
         with open(path, "a", encoding="utf-8") as handle:
-            handle.write('{"outcome":"delivered","duration_s":1e309,"tool_calls":NaN,"tool_stats":{"x":{"calls":-1e309,"errors":0}}}\n')
+            handle.write('{"outcome":"delivered","duration_s":1e309,"tool_calls":NaN,"tool_errors":1%s,"tool_stats":{"x":{"calls":-1e309,"errors":0}}}\n' % ("0" * 400))
 
         def refuse(name):
             raise AssertionError(name)
 
         out = json.loads(self.ctx.tools["run_receipts_query"][1]({"action": "last", "n": 1}), parse_constant=refuse)
         self.assertIsNone(out["receipts"][0]["duration_s"])
+        self.assertIsNone(out["receipts"][0]["tool_errors"])
         self.assertEqual(out["receipts"][0]["tool_stats"], {"x": {"calls": None, "errors": 0}})
 
     def test_platform_cron_with_opaque_session_id(self):
